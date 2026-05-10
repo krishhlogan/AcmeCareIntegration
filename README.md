@@ -158,27 +158,86 @@ Please include in your README:
 
 ---
 
-## Your Notes (fill this in)
+## Your Notes
 
-> Replace this section with your approach, assumptions, tradeoffs, known
-> gaps, AI tool usage, and how you verified the solution.
+### What I changed and why
+
+**`models.py`**
+- `full_name` now combines `first_name + lastName` (the starter only used `first_name`).
+- Added `_parse_care_level()` to normalise all three legacy forms (`3`, `"3"`, `"level_3"`) into `int | None`. Unrecognisable strings (e.g. `"high"`) resolve to `None` and emit a `mapping_warning` rather than failing the record — the level is unknown, not the record.
+- `date_of_birth` is now parsed from `dob`; an invalid ISO date raises `MalformedRecordError`.
+- `last_updated` is guarded: missing or unparseable raises `MalformedRecordError`.
+- `is_active` now applies the `deleted_at` override: `effective_is_active = not deleted_at and is_active`. Using `not deleted_at` (rather than `deleted_at is None`) also handles legacy payloads that send `false` or `""` for the field.
+- Added `mapping_warnings: list[str]` to `Resident` so per-field warnings can bubble up to `SyncResult.warnings` without aborting the record.
+
+**`sync.py`** (full rewrite of the orchestrator)
+- Pagination loop following `next_cursor` until `None`.
+- Infinite loop guard via a `seen_cursors` set — duplicate cursor stops the run and records an error.
+- `_fetch_with_retry()` retries up to 3 times on `RateLimitError` and `TransientProviderError`, honouring `retry_after`. `PermanentProviderError` is re-raised immediately.
+- Per-record `MalformedRecordError` is caught — bad record increments `failed`, appends to `errors`, and sync continues with the next record.
+- `_upsert()` implements stale-write protection and correctly increments `created` / `updated` / `skipped`.
+
+**`tests/test_sync_edge_cases.py`** (new file, 20 tests)
+Covers retry success, retry exhaustion, permanent error mid-pagination, infinite loop guard, all `care_level` normalization forms, unrecognisable `care_level` warning, `full_name` mapping, `deleted_at` override (including future-dated), and missing/invalid `last_updated`.
+
+---
+
+### Tradeoffs
+
+- **Retry budget is exactly 3.** Simple and meets the spec. Exponential backoff is not implemented — the test harness uses `retry_after=0` and has a per-test timeout, so layering additional sleep would cause flakiness.
+- **Stale-write uses `>=`.** `existing.updated_at >= incoming.updated_at` skips same-timestamp re-sends. This is idempotent and conservative — a record already at the same timestamp carries no new information worth overwriting.
+- **Unrecognisable `care_level` → `None` + warning**, not a hard failure. The resident's other data is valid; losing care level is preferable to dropping the whole record. The warning surfaces it for ops to investigate.
+- **Future `deleted_at` treats the resident as inactive immediately.** The docs do not address scheduled deletions. The conservative choice is to treat the presence of `deleted_at` as the signal, not its value. Documented as a known limitation.
+- **`mapping_warnings` on `Resident` model.** Avoids changing `from_provider_payload`'s return type while still letting warnings reach `SyncResult`. The field is not part of the business record — it is transient plumbing.
+
+---
+
+### Known gaps / what I'd improve with more time
+
+- **Future `deleted_at`**: should compare `deleted_at <= now()` before marking inactive. Currently, any non-null `deleted_at` immediately deactivates the resident, which is wrong for scheduled discharges.
+- **`deleted_at` un-set on re-sync**: if a provider re-sends a record with `deleted_at` removed, the resident is reactivated based on `is_active`. This could accidentally reinstate a deleted resident. A production system should track deletion state internally and require an explicit reversal signal.
+- **`last_modified_by_caregiver` risk**: ignored per docs, but there is a real window where a caregiver tablet edit sits in `last_modified_by_caregiver` before it propagates to `last_updated`. During that window, staleness protection could cause us to skip a newer provider record. Worth monitoring in production.
+- **No structured logging.** The `failed_sync.log` example shows the expected log shape. Adding a proper logger with `run_id`, `cursor`, and `residentId` context would make production debugging significantly easier.
+- **No test for `care_level` warning reaching `SyncResult.warnings` end-to-end** (only tested at the model level). A full sync-loop test with a fixture containing `"high"` would close that gap.
+
+---
+
+### How I used AI tools
+
+Used Claude Code throughout. It helped with the initial code skeleton, test structure, and wording of the decision memo. All logic was reviewed and understood before accepting — in particular, the `deleted_at is None` vs `not deleted_at` bug was caught during review and corrected. The implementation was verified by running `pytest` (31 passed) and manually running `python run_sync.py` against each failure scenario (`--rate-limit`, `--permanent`, `--loop-trap`, `--seeded`, `--errors`).
+
+---
+
+### How I ran and validated the solution
+
+```bash
+python -m venv .venv
+source .venv/Scripts/activate
+pip install -e ".[dev]"
+
+# Full test suite — 31 passed
+pytest -v
+
+# Manual runs
+python run_sync.py                 # happy path
+python run_sync.py --seeded        # staleness demo (RES-9000 skipped)
+python run_sync.py --rate-limit    # retry demo
+python run_sync.py --permanent     # mid-pagination abort
+python run_sync.py --loop-trap     # infinite loop guard
+python run_sync.py --errors        # malformed record handling
+```
+
+---
 
 ### Decision memo
 
-Briefly answer (4-8 sentences total):
+1. **`care_level` polymorphism** — `_parse_care_level(val)` normalises all three legacy forms: integers pass through, numeric strings are cast with `int()`, `"level_N"` strings have the prefix stripped (case-insensitively) then cast, and `null` / missing maps to `None`. Any unrecognisable string (e.g. `"high"`) also maps to `None` and emits a `mapping_warning` rather than failing the record.
 
-1. How did you handle the polymorphic `care_level` field documented in
-   `docs/PROVIDER_API.md`?
-2. When a record carries both `is_active` and `deleted_at`, which wins, and
-   why?
-3. Did you use `last_updated` or `last_modified_by_caregiver` for stale-write
-   protection? Why?
-4. **Past the table.** The Binding rules section of `docs/PROVIDER_API.md`
-   resolves the documented cases. For each of the three above, name **one
-   edge case the docs do NOT pin down** (e.g., an unknown `care_level`
-   variant; `deleted_at` arriving in the future or being un-set on a later
-   sync; a real situation in which `last_modified_by_caregiver` should
-   matter for staleness) and how your code handles it.
+2. **`deleted_at` vs `is_active`** — `deleted_at` wins. `effective_is_active = not deleted_at and is_active`. The PROVIDER_API.md v2.0 binding rule is explicit: *"When `deleted_at` is set, treat the resident as inactive even if `is_active` is `true`."* `deleted_at` is the newer, authoritative mechanism; `is_active` predates v2.0 and was never retrofitted on legacy records. Using `not deleted_at` rather than `deleted_at is None` also handles legacy payloads that send `false` or `""`.
 
-We will challenge these decisions with a fresh provider example in the
-technical interview.
+3. **Staleness key** — `last_updated`, mapped to `Resident.updated_at`. The v1.8 binding rule is unambiguous: `last_modified_by_caregiver` is informational only. Using it would also introduce inconsistency across pre-v1.8 records that lack the field entirely.
+
+4. **Undocumented edge cases:**
+   - *`care_level`*: A free-text label like `"high"` or `"critical"` — not covered by the docs. My code maps it to `None` and emits a warning. This is safe but silently loses intent; a production system should alert and investigate the new variant.
+   - *`deleted_at`*: A future-dated timestamp (e.g. a scheduled discharge date). The docs only say "if set, treat as inactive" — they do not qualify by time. My code treats any non-null `deleted_at` as inactive immediately, which is conservative but wrong for scheduled future deletions. Documented as a known limitation.
+   - *`last_modified_by_caregiver`*: A caregiver edits a record on tablet at `09:00`; the provider's server-side `last_updated` doesn't propagate until `09:30` due to queue backlog. A sync at `09:15` sees `last_updated=08:00` and, using only that field, may overwrite a newer internal record with a stale-looking provider one — the exact failure staleness protection is meant to prevent. My code ignores this per the docs, but flags it as a known risk worth monitoring.

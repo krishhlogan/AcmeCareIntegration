@@ -1,0 +1,34 @@
+{
+  "residents": [
+    {
+      "residentId": "RES-W001",
+      "first_name": "Harper",
+      "lastName": "Walsh",
+      "dob": "1947-03-10",
+      "room": "301",
+      "care_level": "high",
+      "last_updated": "2024-04-01T08:00:00+00:00",
+      "is_active": true
+    },
+    {
+      "residentId": "RES-W002",
+      "first_name": "Jordan",
+      "lastName": "Mills",
+      "dob": "1950-07-22",
+      "room": "302",
+      "care_level": "critical",
+      "last_updated": "2024-04-02T08:00:00+00:00",
+      "is_active": true
+    },
+    {
+      "residentId": "RES-W003",
+      "first_name": "River",
+      "lastName": "Stone",
+      "dob": "1943-11-15",
+      "room": "303",
+      "care_level": 3,
+      "last_updated": "2024-04-03T08:00:00+00:00",
+      "is_active": true
+    }
+  ]
+}
